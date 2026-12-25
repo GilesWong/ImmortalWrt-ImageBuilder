@@ -80,7 +80,7 @@ jobs:
           esac
           IMAGE="immortalwrt/imagebuilder:x86-64-openwrt-${{ github.event.inputs.luci_version }}"
           docker pull "$IMAGE"
-          IMAGE_DIGEST="$(docker image inspect "$IMAGE" --format '{{.Digest}}')"
+          IMAGE_DIGEST="$(docker image inspect "$IMAGE" --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}' | sed 's/^[^@]*@//')"
           EXPECTED_HOME_GW_SH_SHA256="$(sha256sum "${{ github.workspace }}/files/etc/uci-defaults/99-home-gw.sh" | awk '{print $1}')"
           EXPECTED_NIKKI_FEED_SH_SHA256="$(sha256sum "${{ github.workspace }}/files/etc/uci-defaults/97-nikki-feed.sh" | awk '{print $1}')"
           mkdir -p "${{ github.workspace }}/bin" "${{ github.workspace }}/out"
