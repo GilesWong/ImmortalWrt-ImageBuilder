@@ -1,66 +1,36 @@
 name: Build 25.12.x x86-64
+
 on:
   workflow_dispatch:
     inputs:
       luci_version:
-        description: "选择luci版本"
+        description: "ImmortalWrt 25.12.x ImageBuilder version"
         required: false
-        default: "25.12.1"
+        default: "25.12.2"
         type: choice
         options:
-          - 25.12.0
-          - 25.12.1
           - 25.12.2
-      natfrp_version:
-        description: "natfrp(SakuraFrp)版本号, 可在 https://nya.globalslb.net/natfrp/client/launcher-openwrt/ 查看"
-        required: false
-        default: "3.1.8"
-        type: string
-      custom_router_ip:
-        description: "请设置路由器的管理地址(仅对多网口路由器有效) 格式:192.168.x.1 或 10.x.x.1"
-        required: true
-        default: "192.168.100.1"
       profile:
-        description: '选择软件包空间大小'
+        description: 'Rootfs size'
         required: true
         type: choice
-        default: '1G'
+        default: '2G'
         options:
           - '1G'
           - '2G'
           - '3G'
           - '4G'
-      enable_store:
-        description: "集成 store 商店"
-        required: false
-        type: boolean
-        default: false
       include_docker:
-        description: |
-          是否编译 Docker 插件
+        description: "Include Docker LuCI app"
         required: true
         default: 'no'
         type: choice
         options:
-          - 'yes'
           - 'no'
-      enable_pppoe:
-        description: "是否配置PPPoE拨号信息?"
-        required: true
-        default: 'no'
-        type: choice
-        options:
-        - 'yes'
-        - 'no'
-      pppoe_account:
-        description: "宽带账号 (若启用PPPoE)"
-        required: false
-      pppoe_password:
-        description: "宽带密码 (若启用PPPoE)"
-        required: false
+          - 'yes'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -71,98 +41,77 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Set executable permissions
-        run: chmod +x ${{ github.workspace }}/x86-64/build25.sh
+        run: chmod +x "${{ github.workspace }}/x86-64/build25.sh"
 
-      - name: Save Custom Router IP into OpenWrt files
+      - name: Prepare pinned mosdns local packages
         run: |
-          mkdir -p "${{ github.workspace }}/custom"
-          echo "${{ github.event.inputs.custom_router_ip }}" > "${{ github.workspace }}/custom/custom_router_ip.txt"
-          echo "您设置的路由器管理地址是:${{ github.event.inputs.custom_router_ip }}"
-          # 后续步骤会将该文件映射到路由器/etc/config/custom_router_ip.txt 以便用于开机脚本99-custom.sh读取用户设置的ip
-      
-      - name: Validate PPPoE Inputs
-        run: |
-          if [[ "${{ inputs.enable_pppoe }}" == "yes" ]]; then
-            if [[ -z "${{ inputs.pppoe_account }}" || -z "${{ inputs.pppoe_password }}" ]]; then
-              echo "Error: PPPoE account and password must be provided when PPPoE is enabled!"
-              exit 1
-            fi
-          fi
-      
-      - name: Enable Store integration
-        run: |
-          if [ "${{ github.event.inputs.enable_store }}" == "true" ]; then
-            echo 'CUSTOM_PACKAGES="$CUSTOM_PACKAGES luci-app-store"' >> shell/apk-custom-packages.sh
-            echo "✅ 已追加 luci-app-store"
-          else
-            echo "❎ 未启用 luci-app-store"
-          fi
+          set -euo pipefail
+          MOSDNS_TARBALL="/tmp/mosdns-x86_64-openwrt-25.12.tar.gz"
+          curl -fsSL -o "$MOSDNS_TARBALL" \
+            "https://github.com/sbwml/luci-app-mosdns/releases/download/v5.3.4-r15/x86_64-openwrt-25.12.tar.gz"
+          echo "d7147e3e7af7e2c7e849f3f501d06ec5bfbc8630c26267ee609c4b8601626e2c  $MOSDNS_TARBALL" | sha256sum -c -
+          rm -rf /tmp/packages_ci
+          tar -xzf "$MOSDNS_TARBALL" -C /tmp
+          mkdir -p "$GITHUB_WORKSPACE/local-packages"
+          for f in \
+            "geo2txt-1.0.0-r1.apk" \
+            "luci-app-mosdns-1.7.15-r1.apk" \
+            "luci-i18n-mosdns-zh-cn-26.255.53985~73981c0.apk" \
+            "mosdns-5.3.4-r15.apk"; do
+            cp "/tmp/packages_ci/$f" "$GITHUB_WORKSPACE/local-packages/$f"
+          done
+          cat > "$GITHUB_WORKSPACE/local-packages/SHA256SUMS" <<'EOF'
+          a983359c1a3051e0a4318c792b82b74d5d3cabe2777ad846c811ca424350991c  geo2txt-1.0.0-r1.apk
+          d483c6f0b78eff5e4e21ec66820f31d0a6189a18b81f01e2330093c09bb73c98  luci-app-mosdns-1.7.15-r1.apk
+          3654cc2491c5487686a4a632f68958de386c84a444d18aba6bfe3400d6aafccd  luci-i18n-mosdns-zh-cn-26.255.53985~73981c0.apk
+          f0f19175792a51f6e3999f9921e55239a1ee4ceedc8315b3d03d2b45c899cd2f  mosdns-5.3.4-r15.apk
+          EOF
+          (cd "$GITHUB_WORKSPACE/local-packages" && sha256sum -c SHA256SUMS)
 
-      - name: Build ImmortalWrt-x86-64-efi 25.12.x
+      - name: Build ImmortalWrt x86-64 25.12.x (BIOS image)
         run: |
+          set -euo pipefail
           profile="${{ github.event.inputs.profile }}"
           case "$profile" in
-            1G)
-              ROOTFS_SIZE=1024
-              ;;
-            2G)
-              ROOTFS_SIZE=2048
-              ;;
-            3G)
-              ROOTFS_SIZE=3072
-              ;;
-            4G)
-              ROOTFS_SIZE=4096
-              ;;
+            1G) ROOTFS_SIZE=1024 ;;
+            2G) ROOTFS_SIZE=2048 ;;
+            3G) ROOTFS_SIZE=3072 ;;
+            4G) ROOTFS_SIZE=4096 ;;
           esac
-          echo "ROOTFS_SIZE=$ROOTFS_SIZE" >> $GITHUB_ENV
-          include_docker="${{ github.event.inputs.include_docker }}"
-          luci_version="${{ github.event.inputs.luci_version }}"
-          echo "Building for rootfs_size: $profile"
+          IMAGE="immortalwrt/imagebuilder:x86-64-openwrt-${{ github.event.inputs.luci_version }}"
+          docker pull "$IMAGE"
+          IMAGE_DIGEST="$(docker image inspect "$IMAGE" --format '{{.Digest}}')"
+          EXPECTED_HOME_GW_SH_SHA256="$(sha256sum "${{ github.workspace }}/files/etc/uci-defaults/99-home-gw.sh" | awk '{print $1}')"
+          EXPECTED_NIKKI_FEED_SH_SHA256="$(sha256sum "${{ github.workspace }}/files/etc/uci-defaults/97-nikki-feed.sh" | awk '{print $1}')"
+          mkdir -p "${{ github.workspace }}/bin" "${{ github.workspace }}/out"
           docker run --rm -i \
             --user root \
             -v "${{ github.workspace }}/bin:/home/build/immortalwrt/bin" \
-            -v "${{ github.workspace }}/files:/home/build/immortalwrt/files" \
-            -v "${{ github.workspace }}/custom:/home/build/immortalwrt/files/etc/config" \
-            -v "${{ github.workspace }}/x86-64/imm25.config:/home/build/immortalwrt/.config" \
-            -v "${{ github.workspace }}/shell:/home/build/immortalwrt/shell" \
-            -v "${{ github.workspace }}/x86-64/build25.sh:/home/build/immortalwrt/build.sh" \
-            -e PROFILE=$ROOTFS_SIZE \
-            -e INCLUDE_DOCKER=$include_docker \
-            -e ENABLE_PPPOE=${{ inputs.enable_pppoe }} \
-            -e PPPOE_ACCOUNT=${{ inputs.pppoe_account }} \
-            -e PPPOE_PASSWORD=${{ inputs.pppoe_password }} \
-            -e NATFRP_VERSION=${{ inputs.natfrp_version }} \
-          immortalwrt/imagebuilder:x86-64-openwrt-${luci_version} /bin/bash /home/build/immortalwrt/build.sh
-          
+            -v "${{ github.workspace }}/shell:/home/build/immortalwrt/shell:ro" \
+            -v "${{ github.workspace }}/files:/mnt/home-gw-files:ro" \
+            -v "${{ github.workspace }}/local-packages:/mnt/local-packages:ro" \
+            -v "${{ github.workspace }}/out:/mnt/out" \
+            -v "${{ github.workspace }}/x86-64/build25.sh:/home/build/immortalwrt/build.sh:ro" \
+            -e ROOTFS_PARTSIZE="$ROOTFS_SIZE" \
+            -e INCLUDE_DOCKER="${{ github.event.inputs.include_docker }}" \
+            -e EXTRA_FILES_DIR=/mnt/home-gw-files \
+            -e LOCAL_PACKAGES_DIR=/mnt/local-packages \
+            -e OUT_DIR=/mnt/out \
+            -e MAKE_MANIFEST=1 \
+            -e SOURCE_REVISION="${{ github.sha }}" \
+            -e SOURCE_DIRTY=no \
+            -e IMAGEBUILDER_IMAGE="$IMAGE" \
+            -e IMAGEBUILDER_DIGEST="$IMAGE_DIGEST" \
+            -e EXPECTED_HOME_GW_SH_SHA256="$EXPECTED_HOME_GW_SH_SHA256" \
+            -e EXPECTED_NIKKI_FEED_SH_SHA256="$EXPECTED_NIKKI_FEED_SH_SHA256" \
+            "$IMAGE" /bin/bash /home/build/immortalwrt/build.sh
 
-      - name: Create info
-        run: |
-          cat > ${{ github.workspace }}/router-info.md <<EOF
-          ## 📡 路由器后台信息
-          <a href="https://wkdaily.cpolar.cn/archives/1">
-           <img src="https://img.shields.io/badge/若下载慢可套用国内加速站下载-FC7C0D?logo=github&logoColor=fff&labelColor=000&style=for-the-badge"/>
-          </a>
-          
-          - 🏠 **后台地址**: ${{ github.event.inputs.custom_router_ip }}
-          - 👤 **用户名**: root
-          - 🔑 **密码**: 无
-          EOF
-
-          if [ "${{ github.event.inputs.include_docker }}" == "yes" ]; then
-            extra_content="#### 默认带docker"
-            echo -e "\n$extra_content" >> ${{ github.workspace }}/router-info.md
-          else
-            echo -e "\n#### 不带docker" >> ${{ github.workspace }}/router-info.md
-          fi
-
-      - name: Upload ImmortWrt as release assets
-        uses: softprops/action-gh-release@v3
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v6
         with:
-          tag_name: Autobuild-x86-64
-          body_path: ${{ github.workspace }}/router-info.md
-          files: |
-            ${{ github.workspace }}/bin/targets/x86/64/*squashfs-combined-efi.img.gz
-          token: ${{ secrets.GITHUB_TOKEN }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: immortalwrt-x86-64-25.12
+          path: |
+            out/*.img.gz
+            out/manifest.txt
+            out/build-info.txt
+            out/SHA256SUMS

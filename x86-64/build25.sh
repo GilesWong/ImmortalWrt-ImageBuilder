@@ -1,197 +1,268 @@
 #!/bin/bash
-# Log file for debugging
-# 目前支持少部分第三方软件apk 通过打开shell/apk-custom-packages.sh的注释来集成
-source shell/apk-custom-packages.sh
-echo "第三方apk软件包: $CUSTOM_PACKAGES"
-LOGFILE="/tmp/uci-defaults-log.txt"
-echo "Starting 99-custom.sh at $(date)" >> $LOGFILE
-echo "编译固件大小为: $PROFILE MB"
-echo "Include Docker: $INCLUDE_DOCKER"
+# ImmortalWrt 25.12.x ImageBuilder build script (home-gw migration branch).
+# Safe for local/rootless podman use:
+#   - no PPPoE or other credentials are generated, printed, or embedded
+#   - all paths are parameterized via WORKDIR
+#   - local packages / files overlays are copied into the ImageBuilder tree
+#   - no unpinned third-party git clone or wget is performed
 
-echo "Create pppoe-settings"
-mkdir -p  /home/build/immortalwrt/files/etc/config
+set -euo pipefail
 
-# 创建pppoe配置文件 yml传入环境变量ENABLE_PPPOE等 写入配置文件 供99-custom.sh读取
-cat << EOF > /home/build/immortalwrt/files/etc/config/pppoe-settings
-enable_pppoe=${ENABLE_PPPOE}
-pppoe_account=${PPPOE_ACCOUNT}
-pppoe_password=${PPPOE_PASSWORD}
-EOF
+WORKDIR="${WORKDIR:-$(cd "$(dirname "$0")" && pwd)}"
+ROOTFS_PARTSIZE="${ROOTFS_PARTSIZE:-2048}"
+INCLUDE_DOCKER="${INCLUDE_DOCKER:-no}"
+EXTRA_FILES_DIR="${EXTRA_FILES_DIR:-}"
+LOCAL_PACKAGES_DIR="${LOCAL_PACKAGES_DIR:-}"
+OUT_DIR="${OUT_DIR:-}"
+MAKE_MANIFEST="${MAKE_MANIFEST:-1}"
 
-echo "cat pppoe-settings"
-cat /home/build/immortalwrt/files/etc/config/pppoe-settings
+cd "$WORKDIR"
 
-if [ -z "$CUSTOM_PACKAGES" ]; then
-  echo "⚪️ 未选择 任何第三方软件包"
-else
-  # ============= 同步第三方插件库==============
-  # 同步第三方软件仓库run/apk
-  echo "🔄 正在同步第三方软件仓库 Cloning run file repo..."
-  git clone --depth=1 https://github.com/wukongdaily/apk.git /tmp/store-apk-repo
+# This migration build uses an explicit package list below. Do not source the
+# shared multi-platform shell/apk-custom-packages.sh, which belongs to the
+# rockchip/sunxi/mediatek builders and would pull in unrelated packages.
+CUSTOM_PACKAGES="${CUSTOM_PACKAGES:-}"
 
-  # 拷贝 run/x86 下所有 run 文件和apk文件 到 extra-packages 目录
-  mkdir -p /home/build/immortalwrt/extra-packages
-  cp -r /tmp/store-apk-repo/run/x86/* /home/build/immortalwrt/extra-packages/
+echo "Building home-gw migration image in $WORKDIR"
+echo "ROOTFS_PARTSIZE=${ROOTFS_PARTSIZE}MB"
+echo "Include Docker: ${INCLUDE_DOCKER}"
+echo "Extra packages: ${CUSTOM_PACKAGES:-<none>}"
 
-  echo "✅ Run files copied to extra-packages:"
-  # 解压并拷贝apk到packages目录
-  sh shell/apk-prepare-packages.sh
-  ls -lah /home/build/immortalwrt/packages/
+mkdir -p "$WORKDIR/files"
+if [ -n "$EXTRA_FILES_DIR" ]; then
+    [ -d "$EXTRA_FILES_DIR" ] || {
+        echo "Extra files directory not found: $EXTRA_FILES_DIR" >&2
+        exit 1
+    }
+    if ! EXTRA_SYMLINKS="$(find "$EXTRA_FILES_DIR" -type l -print)"; then
+        echo "Refusing: failed to scan extra files for symlinks" >&2
+        exit 1
+    fi
+    if [ -n "$EXTRA_SYMLINKS" ]; then
+        echo "Refusing: extra files overlay must not contain symlinks" >&2
+        exit 1
+    fi
+    for spec in \
+        "etc/uci-defaults/99-home-gw.sh:${EXPECTED_HOME_GW_SH_SHA256:-}" \
+        "etc/uci-defaults/97-nikki-feed.sh:${EXPECTED_NIKKI_FEED_SH_SHA256:-}"; do
+        protected="${spec%%:*}"
+        expected_hash="${spec#*:}"
+        if [ -e "$EXTRA_FILES_DIR/$protected" ]; then
+            actual_hash="$(sha256sum "$EXTRA_FILES_DIR/$protected" | awk '{print $1}')"
+            if [ -z "$expected_hash" ] || [ "$actual_hash" != "$expected_hash" ]; then
+                echo "Refusing: extra files may not override protected script: $protected" >&2
+                exit 1
+            fi
+        fi
+    done
+    if [ -d "$EXTRA_FILES_DIR/etc/config" ]; then
+        if ! EXTRA_CREDS="$(find "$EXTRA_FILES_DIR/etc/config" -type f -exec awk '
+            $1 == "option" {
+                key=$2
+                gsub(/["\047]/, "", key)
+                if (key ~ /^(username|password|pass|token|psk|private_key|secret|authkey|auth_key|webui_pass|remote_mgmt_pass)$/) {
+                    value=$3
+                    gsub(/["\047]/, "", value)
+                    if (value != "") {
+                        print FILENAME
+                        exit 0
+                    }
+                }
+            }
+        ' {} +)"; then
+            echo "Refusing: failed to scan extra files UCI configs" >&2
+            exit 1
+        fi
+        if [ -n "$EXTRA_CREDS" ]; then
+            echo "Refusing: extra files contain a non-empty credential UCI option" >&2
+            exit 1
+        fi
+    fi
+    if EXTRA_KEYS="$(grep -RIlE -- '-----BEGIN ([A-Z0-9]+ )?PRIVATE KEY-----|tskey-auth-[[:alnum:]_-]+' "$EXTRA_FILES_DIR")"; then
+        if [ -n "$EXTRA_KEYS" ]; then
+            echo "Refusing: extra files contain private-key/AuthKey material" >&2
+            exit 1
+        fi
+    else
+        grep_rc=$?
+        if [ "$grep_rc" != "1" ]; then
+            echo "Refusing: failed to scan extra files for key material" >&2
+            exit 1
+        fi
+    fi
+    cp -a "$EXTRA_FILES_DIR"/. "$WORKDIR/files/"
 fi
 
+LOCAL_MOSDNS=0
+EXPECTED_LOCAL_APKS="geo2txt-1.0.0-r1.apk luci-app-mosdns-1.7.15-r1.apk luci-i18n-mosdns-zh-cn-26.255.53985~73981c0.apk mosdns-5.3.4-r15.apk"
+LOCAL_APK_SPECS="
+geo2txt-1.0.0-r1.apk:a983359c1a3051e0a4318c792b82b74d5d3cabe2777ad846c811ca424350991c
+luci-app-mosdns-1.7.15-r1.apk:d483c6f0b78eff5e4e21ec66820f31d0a6189a18b81f01e2330093c09bb73c98
+luci-i18n-mosdns-zh-cn-26.255.53985~73981c0.apk:3654cc2491c5487686a4a632f68958de386c84a444d18aba6bfe3400d6aafccd
+mosdns-5.3.4-r15.apk:f0f19175792a51f6e3999f9921e55239a1ee4ceedc8315b3d03d2b45c899cd2f
+"
+if [ -n "$LOCAL_PACKAGES_DIR" ]; then
+    [ -d "$LOCAL_PACKAGES_DIR" ] || {
+        echo "Local package directory not found: $LOCAL_PACKAGES_DIR" >&2
+        exit 1
+    }
+    for apk in "$LOCAL_PACKAGES_DIR"/*.apk; do
+        [ -e "$apk" ] || continue
+        name="${apk##*/}"
+        case " $EXPECTED_LOCAL_APKS " in
+            *" $name "*) ;;
+            *) echo "Refusing unlisted local APK: $name" >&2; exit 1 ;;
+        esac
+    done
+    [ -f "$LOCAL_PACKAGES_DIR/SHA256SUMS" ] || {
+        echo "Local package SHA256SUMS is required" >&2
+        exit 1
+    }
+    (cd "$LOCAL_PACKAGES_DIR" && sha256sum -c SHA256SUMS)
+    mkdir -p "$WORKDIR/packages"
+    for spec in $LOCAL_APK_SPECS; do
+        name="${spec%%:*}"
+        expected_hash="${spec#*:}"
+        [ -f "$LOCAL_PACKAGES_DIR/$name" ] || {
+            echo "Missing required local APK: $name" >&2
+            exit 1
+        }
+        actual_hash="$(sha256sum "$LOCAL_PACKAGES_DIR/$name" | awk '{print $1}')"
+        if [ "$actual_hash" != "$expected_hash" ]; then
+            echo "Local APK hash mismatch: $name" >&2
+            exit 1
+        fi
+        cp -a "$LOCAL_PACKAGES_DIR/$name" "$WORKDIR/packages/"
+    done
+    LOCAL_MOSDNS=1
+fi
 
-# 输出调试信息
-echo "$(date '+%Y-%m-%d %H:%M:%S') - 开始构建固件..."
+# Nikki third-party feed (signed, x86_64 OpenWrt 25.12). The key is mandatory:
+# a home-gw image must never silently degrade to a build without Nikki.
+NIKKI_FEED_URL="https://nikkinikki.pages.dev/openwrt-25.12/x86_64/nikki/packages.adb"
+NIKKI_KEY="$WORKDIR/files/etc/apk/keys/nikki.pem"
+if [ ! -f "$NIKKI_KEY" ]; then
+    echo "Nikki feed key not found at $NIKKI_KEY" >&2
+    exit 1
+fi
+if ! grep -q '^-----BEGIN PUBLIC KEY-----' "$NIKKI_KEY" || \
+   grep -q 'PRIVATE KEY' "$NIKKI_KEY"; then
+    echo "Refusing: Nikki key must be a PEM public key" >&2
+    exit 1
+fi
+mkdir -p "$WORKDIR/keys"
+cp -f "$NIKKI_KEY" "$WORKDIR/keys/nikki.pem"
+touch "$WORKDIR/repositories"
+if ! grep -qxF "$NIKKI_FEED_URL" "$WORKDIR/repositories"; then
+    echo "$NIKKI_FEED_URL" >> "$WORKDIR/repositories"
+fi
+echo "Nikki feed enabled: $NIKKI_FEED_URL"
 
-# ============= imm仓库内的插件==============
-# 定义所需安装的包列表 下列插件你都可以自行删减
+# Local third-party APKs are SHA-256-pinned by the caller and ImageBuilder signs
+# its local package index. Never disable signature checks for any source.
+if [ ! -f "$WORKDIR/.config" ] || \
+   ! grep -qx 'CONFIG_SIGNATURE_CHECK=y' "$WORKDIR/.config" || \
+   grep -q '^# CONFIG_SIGNATURE_CHECK is not set' "$WORKDIR/.config"; then
+    echo "Refusing build: CONFIG_SIGNATURE_CHECK=y is required and unambiguous" >&2
+    exit 1
+fi
+
+# Build only the BIOS squashfs-combined image (plus kernel/rootfs needed for it)
+# unless the caller explicitly requests all image formats.
+if [ "${MINIMAL_IMAGES:-1}" = "1" ] && [ -f "$WORKDIR/.config" ]; then
+    sed -i -E \
+        -e 's/^CONFIG_TARGET_ROOTFS_TARGZ=y/# CONFIG_TARGET_ROOTFS_TARGZ is not set/' \
+        -e 's/^CONFIG_TARGET_ROOTFS_EXT4FS=y/# CONFIG_TARGET_ROOTFS_EXT4FS is not set/' \
+        -e 's/^CONFIG_GRUB_EFI_IMAGES=y/# CONFIG_GRUB_EFI_IMAGES is not set/' \
+        -e 's/^CONFIG_QCOW2_IMAGES=y/# CONFIG_QCOW2_IMAGES is not set/' \
+        -e 's/^CONFIG_VDI_IMAGES=y/# CONFIG_VDI_IMAGES is not set/' \
+        -e 's/^CONFIG_VMDK_IMAGES=y/# CONFIG_VMDK_IMAGES is not set/' \
+        -e 's/^CONFIG_VHDX_IMAGES=y/# CONFIG_VHDX_IMAGES is not set/' \
+        "$WORKDIR/.config"
+fi
+
 PACKAGES=""
-PACKAGES="$PACKAGES curl"
-PACKAGES="$PACKAGES luci-i18n-diskman-zh-cn"
-PACKAGES="$PACKAGES luci-i18n-firewall-zh-cn"
-PACKAGES="$PACKAGES luci-theme-argon"
-PACKAGES="$PACKAGES luci-app-argon-config"
-PACKAGES="$PACKAGES luci-i18n-argon-config-zh-cn"
-#25.12
-PACKAGES="$PACKAGES luci-i18n-package-manager-zh-cn"
-PACKAGES="$PACKAGES luci-i18n-ttyd-zh-cn"
-PACKAGES="$PACKAGES openssh-sftp-server"
+# Base utilities / LuCI
+PACKAGES="$PACKAGES curl ca-bundle ca-certificates bash ethtool ip-full yq sudo"
+PACKAGES="$PACKAGES luci-i18n-base-zh-cn luci-app-firewall luci-i18n-firewall-zh-cn"
+PACKAGES="$PACKAGES luci-theme-argon luci-app-argon-config luci-i18n-argon-config-zh-cn"
+PACKAGES="$PACKAGES luci-i18n-package-manager-zh-cn luci-app-diskman luci-i18n-diskman-zh-cn"
+PACKAGES="$PACKAGES luci-app-ramfree luci-i18n-ramfree-zh-cn"
+PACKAGES="$PACKAGES ttyd luci-app-ttyd luci-i18n-ttyd-zh-cn openssh-sftp-server"
+PACKAGES="$PACKAGES dnsmasq-full ppp ppp-mod-pppoe"
 
-# 文件管理器
-PACKAGES="$PACKAGES luci-i18n-filemanager-zh-cn"
-
-# ============= 自定义新增：仓库内置软件 =============
-# AdGuard Home（官方源无 zh-cn 翻译，界面为英文）
-PACKAGES="$PACKAGES adguardhome luci-app-adguardhome"
-# mDNS 服务发现
-PACKAGES="$PACKAGES avahi-dbus-daemon"
-# DDNS-GO
+# Network services
 PACKAGES="$PACKAGES ddns-go luci-app-ddns-go luci-i18n-ddns-go-zh-cn"
-# Tailscale 组网
 PACKAGES="$PACKAGES tailscale luci-app-tailscale-community luci-i18n-tailscale-community-zh-cn"
-# KMS 激活
-PACKAGES="$PACKAGES vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn"
-# socat（二进制 + Lua 运行环境 + 兼容层，配合 files/ 里的 LuCI 界面文件）
 PACKAGES="$PACKAGES socat luci-compat luci-lua-runtime"
-# 网络唤醒++（LuCI 界面同样通过 files/ 覆盖，仅需依赖 etherwake）
-PACKAGES="$PACKAGES etherwake"
-# natfrp（SakuraFrp，官方源没有，使用本地下载的 apk；依赖同上）
-PACKAGES="$PACKAGES luci-app-natfrp"
-# UPnP（含 nftables 版 daemon）
-PACKAGES="$PACKAGES luci-app-upnp luci-i18n-upnp-zh-cn miniupnpd-nftables"
-# Netdata 实时监控
-PACKAGES="$PACKAGES netdata luci-app-netdata luci-i18n-netdata-zh-cn"
-# nlbwmon 带宽监控
+PACKAGES="$PACKAGES miniupnpd-nftables luci-app-upnp luci-i18n-upnp-zh-cn"
 PACKAGES="$PACKAGES nlbwmon luci-app-nlbwmon luci-i18n-nlbwmon-zh-cn"
-# 定时限速 eqosplus（第三方 apk，见下方下载块）
-PACKAGES="$PACKAGES ip-full tc nftables bc kmod-ifb luci-app-eqosplus luci-i18n-eqosplus-zh-cn"
-# 网络测速 netspeedtest（第三方 apk，见下方下载块）
-PACKAGES="$PACKAGES luci-app-netspeedtest luci-i18n-netspeedtest-zh-cn ookla-speedtest homebox iperf3-ssl jq"
-PACKAGES="$PACKAGES python3-light python3-pkg-resources python3-xml python3-email python3-urllib python3-codecs python3-openssl"
-# ======== shell/apk-custom-packages.sh =======
-# 合并imm仓库以外的第三方插件 暂时注释
-PACKAGES="$PACKAGES $CUSTOM_PACKAGES"
+PACKAGES="$PACKAGES samba4-server luci-app-samba4 luci-i18n-samba4-zh-cn"
+PACKAGES="$PACKAGES vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn"
+PACKAGES="$PACKAGES watchcat luci-app-watchcat luci-i18n-watchcat-zh-cn"
+PACKAGES="$PACKAGES hd-idle luci-app-hd-idle luci-i18n-hd-idle-zh-cn"
+PACKAGES="$PACKAGES netdata luci-app-netdata luci-i18n-netdata-zh-cn"
+PACKAGES="$PACKAGES avahi-dbus-daemon wsdd2 etherwake"
 
+# Kernel / storage / sysctl support
+PACKAGES="$PACKAGES kmod-nft-fullcone kmod-tcp-bbr kmod-sched kmod-tun"
+PACKAGES="$PACKAGES kmod-nf-conntrack-netlink kmod-igc"
+PACKAGES="$PACKAGES zram-swap kmod-zram"
 
-# 判断是否需要编译 Docker 插件
+# Nikki transparent proxy (Mihomo) and its kernel dependencies.
+PACKAGES="$PACKAGES nikki luci-app-nikki luci-i18n-nikki-zh-cn mihomo-meta"
+PACKAGES="$PACKAGES kmod-inet-diag kmod-nft-socket kmod-nft-tproxy kmod-dummy"
+
+# Local packages (mosdns + LuCI from sbwml 25.12 release).
+# v2ray-geoip/geosite are intentionally taken from the signed 25.12 feed; the
+# older pinned local copies would lose apk version comparison anyway.
+if [ "$LOCAL_MOSDNS" = "1" ]; then
+    PACKAGES="$PACKAGES mosdns luci-app-mosdns luci-i18n-mosdns-zh-cn v2ray-geoip v2ray-geosite"
+fi
+
+# LuCI apps shipped as files overlays (no apk in official feeds)
+# luci-app-socat, luci-app-wolplus, luci-app-natfrp
+
+PACKAGES="$PACKAGES ${CUSTOM_PACKAGES:-}"
+
 if [ "$INCLUDE_DOCKER" = "yes" ]; then
     PACKAGES="$PACKAGES luci-i18n-dockerman-zh-cn"
-    echo "Adding package: luci-i18n-dockerman-zh-cn"
 fi
 
-# 若构建openclash 则添加内核
-if echo "$PACKAGES" | grep -q "luci-app-openclash"; then
-    echo "✅ 已选择 luci-app-openclash，添加 openclash core"
-    mkdir -p files/etc/openclash/core
-    # Download clash_meta
-    META_URL="https://raw.githubusercontent.com/vernesong/OpenClash/core/master/meta/clash-linux-amd64-v1.tar.gz"
-    wget -qO- $META_URL | tar xOvz > files/etc/openclash/core/clash_meta
-    chmod +x files/etc/openclash/core/clash_meta
-    # Download GeoIP and GeoSite
-    wget -q https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat -O files/etc/openclash/GeoIP.dat
-    wget -q https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat -O files/etc/openclash/GeoSite.dat
-    # Download latest openclash Client
-    URL=$(curl -s https://api.github.com/repos/vernesong/OpenClash/releases/latest \
-      | grep "browser_download_url.*apk" \
-      | head -n1 \
-      | cut -d '"' -f 4)
-    echo "OpenClash latest apk: $URL"
-    wget "$URL" -P /home/build/immortalwrt/packages/
-else
-    echo "⚪️ 未选择 luci-app-openclash"
-fi
-
-if echo "$PACKAGES" | grep -q "luci-app-ssr-plus"; then
-    echo "✅ 已选择 luci-app-ssr-plus，添加 mihomo core"
-    mkdir -p files/usr/bin
-    # Download mihomo
-    MIHOMO_URL="https://github.com/MetaCubeX/mihomo/releases/download/v1.19.24/mihomo-linux-amd64-compatible-v1.19.24.gz"
-    mkdir -p files/usr/bin
-    wget -qO- "$MIHOMO_URL" | gzip -dc > files/usr/bin/mihomo
-    chmod +x files/usr/bin/mihomo
-    echo "✅ 已下载 mihomo core"
-    ls -lah files/usr/bin
-else
-    echo "⚪️ 未选择 luci-app-ssr-plus"
-fi
-
-# ============= luci-app-natfrp (SakuraFrp) =============
-# 25.12 官方源没有此包，上游按架构提供预编译 apk。
-# 版本由 workflow 输入 NATFRP_VERSION 指定（默认 3.1.8），可在此查看可用版本:
-#   https://nya.globalslb.net/natfrp/client/launcher-openwrt/
-# 注意：上游文件名带架构后缀(-x86_64)，而 OpenWrt 的 apk 索引按 name-version.apk 查找，
-#       必须去掉 -x86_64，否则会报 "package mentioned in index not found"。
-NATFRP_VER="${NATFRP_VERSION:-3.1.8}"
-NATFRP_DIR_URL="https://nya.globalslb.net/natfrp/client/launcher-openwrt/${NATFRP_VER}/"
-mkdir -p /home/build/immortalwrt/packages
-# 自动探测该版本目录下真实的 x86_64 apk 文件名（避免 release 号 rN 变化导致失效）
-NATFRP_SRC=$(wget -qO- "$NATFRP_DIR_URL" | grep -oE 'luci-app-natfrp-[^"/]*x86_64\.apk' | head -n1)
-if [ -z "$NATFRP_SRC" ]; then
-    # 兜底：按常见命名拼接
-    NATFRP_SRC="luci-app-natfrp-${NATFRP_VER}-r5-x86_64.apk"
-fi
-NATFRP_DST=$(echo "$NATFRP_SRC" | sed 's/-x86_64\.apk$/.apk/')
-NATFRP_URL="${NATFRP_DIR_URL}${NATFRP_SRC}"
-echo "⏬ 下载 luci-app-natfrp: $NATFRP_URL -> packages/${NATFRP_DST}"
-wget -qO "/home/build/immortalwrt/packages/${NATFRP_DST}" "$NATFRP_URL"
-ls -lah "/home/build/immortalwrt/packages/${NATFRP_DST}"
-if [ ! -s "/home/build/immortalwrt/packages/${NATFRP_DST}" ]; then
-    echo "❌ luci-app-natfrp 下载失败: $NATFRP_URL"
-    exit 1
-fi
-
-# ============= 第三方 apk: eqosplus / netspeedtest =============
-# 官方源没有这两个插件，从上游 release 下载已编译 apk 到本地 packages/。
-# 升级时改版本号并同步文件名:
-#   eqosplus:     https://github.com/sirpdboy/luci-app-eqosplus/releases
-#   netspeedtest: https://github.com/sirpdboy/netspeedtest/releases
-EQOSPLUS_REL="v1.3.0"
-EQOSPLUS_APKS="luci-app-eqosplus-1.3.0-r20251128.apk luci-i18n-eqosplus-zh-cn-0.apk"
-for f in $EQOSPLUS_APKS; do
-    wget -qO "/home/build/immortalwrt/packages/$f" \
-        "https://github.com/sirpdboy/luci-app-eqosplus/releases/download/${EQOSPLUS_REL}/$f" \
-        || { echo "❌ eqosplus 下载失败: $f"; exit 1; }
-done
-
-NETSPEED_REL="v5.2.1"
-# 25.12 用 apk，必须取 SNAPSHOT 包；openwrt-24.10 那个包是 ipk，不能用于 25.12
-NETSPEED_TAR="SNAPSHOT-x86_64.tar.gz"
-wget -qO /tmp/netspeedtest.tar.gz \
-    "https://github.com/sirpdboy/netspeedtest/releases/download/${NETSPEED_REL}/${NETSPEED_TAR}" \
-    || { echo "❌ netspeedtest 下载失败"; exit 1; }
-rm -rf /tmp/netspeedtest && mkdir -p /tmp/netspeedtest
-tar -xzf /tmp/netspeedtest.tar.gz -C /tmp/netspeedtest
-cp -v /tmp/netspeedtest/packages_ci/*.apk /home/build/immortalwrt/packages/
-
-# 构建镜像
-echo "$(date '+%Y-%m-%d %H:%M:%S') - Building image with the following packages:"
+echo "$(date '+%Y-%m-%d %H:%M:%S') - Building image with packages:"
 echo "$PACKAGES"
 
-make image PROFILE="generic" PACKAGES="$PACKAGES" FILES="/home/build/immortalwrt/files" ROOTFS_PARTSIZE=$PROFILE
+make image \
+    PROFILE="generic" \
+    PACKAGES="$PACKAGES" \
+    FILES="$WORKDIR/files" \
+    ROOTFS_PARTSIZE="$ROOTFS_PARTSIZE"
 
-if [ $? -ne 0 ]; then
-    echo "$(date '+%Y-%m-%d %H:%M:%S') - Error: Build failed!"
-    exit 1
+if [ -n "$OUT_DIR" ]; then
+    mkdir -p "$OUT_DIR"
+    cp -a "$WORKDIR"/bin/targets/x86/64/*squashfs-combined.img.gz "$OUT_DIR"/
+    if [ "$MAKE_MANIFEST" = "1" ]; then
+        make manifest PROFILE="generic" PACKAGES="$PACKAGES" > "$OUT_DIR/manifest.txt"
+        for pkg in nikki luci-app-nikki luci-i18n-nikki-zh-cn mihomo-meta \
+                   mosdns luci-app-mosdns luci-i18n-mosdns-zh-cn; do
+            if ! awk -v pkg="$pkg" '$1 == pkg {found=1} END {exit !found}' "$OUT_DIR/manifest.txt"; then
+                echo "Required package missing from manifest: $pkg" >&2
+                exit 1
+            fi
+        done
+    fi
+    cat > "$OUT_DIR/build-info.txt" <<EOF
+built_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+source_revision=${SOURCE_REVISION:-unknown}
+source_dirty=${SOURCE_DIRTY:-unknown}
+imagebuilder_image=${IMAGEBUILDER_IMAGE:-unknown}
+imagebuilder_digest=${IMAGEBUILDER_DIGEST:-unknown}
+rootfs_partsize_mib=$ROOTFS_PARTSIZE
+signature_check=required
+nikki_feed=$NIKKI_FEED_URL
+nikki_key_sha256=$(sha256sum "$NIKKI_KEY" | awk '{print $1}')
+EOF
+    (cd "$OUT_DIR" && sha256sum ./*.img.gz ./*.txt > SHA256SUMS)
 fi
 
 echo "$(date '+%Y-%m-%d %H:%M:%S') - Build completed successfully."

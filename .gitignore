@@ -1,0 +1,23 @@
+# Local build artefacts and migration-private material
+/bin/
+/custom/
+/secrets/
+/private-overlay/
+/out/
+/local-packages/
+/extra-packages/
+/packages/
+/files/etc/config/pppoe-settings
+*.apk
+*.run
+*.img
+*.img.gz
+*.key
+*.pem
+# Public Nikki apk feed signing key (not a secret)
+!/files/etc/apk/keys/nikki.pem
+*.bak
+*.bak.*
+*.log
+/manifest.txt
+/SHA256SUMS
